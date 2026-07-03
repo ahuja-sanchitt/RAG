@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,12 +19,18 @@ INDEX_PATH = PROJECT_ROOT / "index.pkl"  # built by ingest.py
 # 384-dim, small and fast; good enough for a basic RAG.
 EMBED_MODEL_NAME = "all-MiniLM-L6-v2"
 
+# Local cross-encoder used to rerank retrieved candidates (see ask.py).
+# Ships with sentence-transformers, so no extra dependency.
+RERANK_MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
 # Claude model used to generate the final answer.
 ANSWER_MODEL = "claude-opus-4-8"
 
 # --- Chunking ------------------------------------------------------------
+# Chunks are built by packing whole sentences up to WORDS_PER_CHUNK words,
+# carrying SENTENCE_OVERLAP sentences into the next chunk for continuity.
 WORDS_PER_CHUNK = 200
-CHUNK_OVERLAP = 40
+SENTENCE_OVERLAP = 1
 
 
 @dataclass
@@ -35,8 +42,9 @@ class Chunk:
     page: int    # 1-indexed page number
 
 
-# The embedding model is heavy to import, so load it lazily and cache it.
+# The models are heavy to import, so load them lazily and cache them.
 _embedder = None
+_reranker = None
 
 
 def get_embedder():
@@ -47,6 +55,16 @@ def get_embedder():
 
         _embedder = SentenceTransformer(EMBED_MODEL_NAME)
     return _embedder
+
+
+def get_reranker():
+    """Return a cached CrossEncoder for reranking (downloaded on first use)."""
+    global _reranker
+    if _reranker is None:
+        from sentence_transformers import CrossEncoder
+
+        _reranker = CrossEncoder(RERANK_MODEL_NAME)
+    return _reranker
 
 
 def embed(texts: list[str]) -> np.ndarray:
@@ -60,20 +78,43 @@ def embed(texts: list[str]) -> np.ndarray:
     )
 
 
+# Split on sentence-ending punctuation followed by whitespace. Simple and
+# dependency-free; good enough for chunking (not perfect on abbreviations).
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def split_sentences(text: str) -> list[str]:
+    """Break text into sentences, collapsing whitespace."""
+    text = " ".join(text.split())  # normalize newlines/spaces from PDF extraction
+    if not text:
+        return []
+    return [s for s in (p.strip() for p in _SENTENCE_RE.split(text)) if s]
+
+
 def chunk_text(text: str) -> list[str]:
-    """Split text into overlapping word windows."""
-    words = text.split()
-    if not words:
+    """Group whole sentences into chunks of ~WORDS_PER_CHUNK words.
+
+    Chunks respect sentence boundaries (so we never cut mid-thought) and carry
+    SENTENCE_OVERLAP trailing sentences into the next chunk for continuity.
+    """
+    sentences = split_sentences(text)
+    if not sentences:
         return []
 
-    step = max(1, WORDS_PER_CHUNK - CHUNK_OVERLAP)
-    chunks = []
-    for start in range(0, len(words), step):
-        window = words[start : start + WORDS_PER_CHUNK]
-        if window:
-            chunks.append(" ".join(window))
-        if start + WORDS_PER_CHUNK >= len(words):
+    chunks: list[str] = []
+    i = 0
+    n = len(sentences)
+    while i < n:
+        words = 0
+        j = i
+        while j < n and words < WORDS_PER_CHUNK:
+            words += len(sentences[j].split())
+            j += 1  # always take at least one sentence, even if it's huge
+        chunks.append(" ".join(sentences[i:j]))
+        if j >= n:
             break
+        # Step forward, leaving SENTENCE_OVERLAP sentences of overlap.
+        i = max(i + 1, j - SENTENCE_OVERLAP)
     return chunks
 
 

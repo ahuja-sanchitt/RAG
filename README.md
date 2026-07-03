@@ -13,12 +13,23 @@ docs/*.pdf ──ingest.py──▶ index.pkl ──ask.py──▶ answer
 ```
 
 1. **Ingest** – `ingest.py` extracts text from each PDF page, splits it into
-   overlapping chunks, and embeds each chunk **locally** with
+   **sentence-aware** chunks (whole sentences packed to ~200 words, with a
+   one-sentence overlap), and embeds each chunk **locally** with
    `sentence-transformers` (no embedding API key needed). The result is saved to
    `index.pkl`.
-2. **Ask** – `ask.py` embeds your question, finds the most similar chunks by
-   cosine similarity, and sends them to `claude-opus-4-8`, which answers using
-   only that context.
+2. **Ask** – `ask.py` uses **two-stage retrieval**: it embeds your question and
+   pulls the top ~20 chunks by cosine similarity (fast), then **reranks** them
+   with a local cross-encoder and keeps the best 4 (accurate). Those go to
+   `claude-opus-4-8`, which answers using only that context.
+
+### Why two-stage retrieval?
+
+Embedding search is fast but approximate — it compares the question and each
+chunk as separate vectors. The **cross-encoder** reads the question and a chunk
+*together* and scores their relevance directly, which is much more accurate but
+too slow to run over every chunk. So we use embeddings to shortlist candidates,
+then the cross-encoder to pick the winners. This is the single biggest lever on
+retrieval quality here.
 
 ## Setup
 
@@ -64,14 +75,19 @@ Re-run `python ingest.py` whenever you add or change PDFs.
 
 ## Tuning knobs
 
-- **Chunk size / overlap** – `WORDS_PER_CHUNK`, `CHUNK_OVERLAP` in `common.py`.
-- **How many chunks to retrieve** – `TOP_K` in `ask.py`.
+- **Chunk size / overlap** – `WORDS_PER_CHUNK`, `SENTENCE_OVERLAP` in `common.py`.
+- **Retrieval width / final count** – `RETRIEVE_K` (shortlist) and `TOP_K` (kept
+  after reranking) in `ask.py`.
 - **Embedding model** – `EMBED_MODEL_NAME` in `common.py` (first run downloads it).
+- **Reranker model** – `RERANK_MODEL_NAME` in `common.py` (downloaded on first
+  question).
 - **Answer model** – `ANSWER_MODEL` in `common.py`.
 
 ## Notes & next steps
 
 This is deliberately minimal — the "vector store" is a NumPy array searched by
-brute force, which is perfectly fine up to tens of thousands of chunks. To grow
-from here you might: swap in a real vector DB (Chroma, FAISS, pgvector), add
-other file types, or return the retrieved snippets alongside the answer.
+brute force, which is perfectly fine up to tens of thousands of chunks. To push
+retrieval quality further you might: swap in a stronger embedding model
+(e.g. `BAAI/bge-small-en-v1.5`), add **hybrid** keyword + semantic search (BM25)
+so exact terms and names aren't missed, or move to a real vector DB
+(Chroma, FAISS, pgvector) once the corpus grows.

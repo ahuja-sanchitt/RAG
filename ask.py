@@ -16,11 +16,12 @@ import numpy as np
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
-from common import ANSWER_MODEL, Chunk, embed, load_index
+from common import ANSWER_MODEL, Chunk, embed, get_reranker, load_index
 
 load_dotenv()  # load ANTHROPIC_API_KEY from a local .env if present
 
-TOP_K = 4
+RETRIEVE_K = 20  # candidates pulled by embedding search (fast, approximate)
+TOP_K = 4        # kept after cross-encoder reranking (slow, accurate)
 
 SYSTEM_PROMPT = (
     "You answer questions using ONLY the provided context excerpts. "
@@ -30,14 +31,28 @@ SYSTEM_PROMPT = (
 )
 
 
-def retrieve(
-    question: str, chunks: list[Chunk], embeddings: np.ndarray
-) -> list[tuple[Chunk, float]]:
-    """Return the TOP_K (chunk, similarity) pairs most similar to the question."""
+def retrieve(question: str, chunks: list[Chunk], embeddings: np.ndarray) -> list[Chunk]:
+    """Fast first pass: return the RETRIEVE_K chunks most similar to the question."""
     q = embed([question])[0]              # normalized query vector
     scores = embeddings @ q               # cosine similarity (rows are normalized)
-    top_idx = np.argsort(scores)[::-1][:TOP_K]
-    return [(chunks[i], float(scores[i])) for i in top_idx]
+    top_idx = np.argsort(scores)[::-1][:RETRIEVE_K]
+    return [chunks[i] for i in top_idx]
+
+
+def rerank(question: str, candidates: list[Chunk]) -> list[tuple[Chunk, float]]:
+    """Second pass: rescore candidates with a cross-encoder, keep the best TOP_K.
+
+    The cross-encoder reads the question and each chunk *together*, so it judges
+    relevance far more accurately than the bi-encoder embedding similarity used
+    for the first pass — at the cost of speed, which is why we only run it on the
+    RETRIEVE_K shortlist.
+    """
+    if not candidates:
+        return []
+    model = get_reranker()
+    scores = model.predict([(question, c.text) for c in candidates])
+    ranked = sorted(zip(candidates, scores), key=lambda cs: cs[1], reverse=True)
+    return [(c, float(s)) for c, s in ranked[:TOP_K]]
 
 
 def build_context(hits: list[tuple[Chunk, float]]) -> str:
@@ -46,16 +61,17 @@ def build_context(hits: list[tuple[Chunk, float]]) -> str:
 
 
 def print_sources(hits: list[tuple[Chunk, float]]) -> None:
-    """Show which chunks were retrieved, so you can see what the answer is based on."""
-    print("Retrieved snippets:")
+    """Show the reranked chunks, so you can see what the answer is based on."""
+    print("Retrieved snippets (reranked):")
     for c, score in hits:
         preview = " ".join(c.text.split())[:120]
-        print(f"  [{score:.2f}] {c.source} p.{c.page}: {preview}...")
+        print(f"  [{score:+.2f}] {c.source} p.{c.page}: {preview}...")
     print()
 
 
 def answer(question: str, client: Anthropic, chunks: list[Chunk], embeddings: np.ndarray) -> str:
-    hits = retrieve(question, chunks, embeddings)
+    candidates = retrieve(question, chunks, embeddings)
+    hits = rerank(question, candidates)
     print_sources(hits)
     context = build_context(hits)
 
